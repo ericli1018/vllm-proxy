@@ -638,6 +638,74 @@ function makeRequest(parsed, path, method, headers, onResponse) {
   return req;
 }
 
+// ── Passthrough Body Cleaner ──────────────────────────────────────────────────
+// Claude Code attaches several Anthropic-proprietary structures to every request
+// that vLLM cannot handle. This cleaner is applied to the body on ALL passthrough
+// paths (/v1/messages → vLLM /v1/messages) before forwarding.
+//
+// 1. redacted_thinking content blocks
+//    Enabled by the `redact-thinking-2026-02-12` beta header. In multi-turn
+//    thinking sessions, Claude Code sends back previous reasoning as encrypted
+//    opaque tokens (signed with Anthropic's private key). vLLM cannot decrypt
+//    them and will error. They must be dropped from assistant message history.
+//    The redacted block is simply omitted; any accompanying text blocks are kept.
+//
+// 2. cache_control fields
+//    Claude Code's prompt-caching beta attaches `cache_control: {type:"ephemeral"}`
+//    to system and message content blocks. vLLM's /v1/messages endpoint may reject
+//    or mishandle these. Strip them from every content block and the system field.
+//
+// 3. anthropic-beta header (handled at the HTTP layer)
+//    Our proxy builds fresh headers for every vLLM request (Content-Type +
+//    Content-Length only), so Claude Code's experimental beta flags never reach
+//    vLLM. This is intentional — no body-level fix needed here.
+
+function stripCacheControl(obj) {
+  if (!obj || typeof obj !== "object") return obj;
+  const out = { ...obj };
+  delete out.cache_control;
+  return out;
+}
+
+function cleanContentBlocks(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return content;
+  return content
+    // Drop encrypted thinking tokens — vLLM has no key to decrypt them
+    .filter(b => b.type !== "redacted_thinking")
+    // Strip cache_control from every surviving block
+    .map(b => stripCacheControl(b));
+}
+
+function cleanBodyForPassthrough(body) {
+  const out = { ...body };
+
+  // Clean system field (may be string or content-block array)
+  if (out.system) {
+    if (typeof out.system === "string") {
+      // no-op, strings can't carry cache_control
+    } else if (Array.isArray(out.system)) {
+      out.system = out.system.map(b => stripCacheControl(b));
+    }
+  }
+
+  // Clean each message's content
+  if (Array.isArray(out.messages)) {
+    out.messages = out.messages.map(msg => {
+      if (!Array.isArray(msg.content)) return msg;
+      const cleaned = cleanContentBlocks(msg.content);
+      // If an assistant message becomes empty after dropping redacted_thinking,
+      // keep a minimal placeholder so the turn structure stays valid
+      if (msg.role === "assistant" && cleaned.length === 0) {
+        return { ...msg, content: [{ type: "text", text: "" }] };
+      }
+      return { ...msg, content: cleaned };
+    });
+  }
+
+  return out;
+}
+
 // ── Passthrough (body forwarded as-is, response streamed back) ────────────────
 function passthroughRequest(parsed, path, body, res, isStream, connId) {
   const payload = JSON.stringify(body);
@@ -768,7 +836,7 @@ app.post("/v1/messages", (req, res) => {
   const target     = getTargetParsed(useThink);
   const targetName = (useThink && VLLM_THINK_PARSED) ? "THINK_URL" : "VLLM_URL";
 
-  const forwardBody = {
+  const rawForward = {
     ...body,
     model,
     // Always filter server tools — vLLM may not know web_search_20250305 etc.
@@ -776,7 +844,12 @@ app.post("/v1/messages", (req, res) => {
   };
 
   // Scenario B no-think server: remove thinking block so vLLM uses server default
-  if (!useThink) delete forwardBody.thinking;
+  if (!useThink) delete rawForward.thinking;
+
+  // Strip redacted_thinking blocks and cache_control fields before forwarding.
+  // Claude Code's beta features (redact-thinking-2026-02-12, prompt-caching-scope-*)
+  // produce these structures, which vLLM cannot process.
+  const forwardBody = cleanBodyForPassthrough(rawForward);
 
   log(connId, `→ /v1/messages  target=${targetName}`);
   passthroughRequest(target, "/v1/messages", forwardBody, res, body.stream ?? false, connId);
@@ -787,7 +860,7 @@ app.post("/v1/messages/count_tokens", (req, res) => {
   const body = req.body;
   if (body.model) body.model = cleanModelName(body.model);
   log("--CTX-", `count_tokens  model=${body.model || "(unset)"}`);
-  passthroughRequest(VLLM_PARSED, "/v1/messages/count_tokens", body, res, false, null);
+  passthroughRequest(VLLM_PARSED, "/v1/messages/count_tokens", cleanBodyForPassthrough(body), res, false, null);
 });
 
 // Models list
