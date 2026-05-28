@@ -1,0 +1,32 @@
+services:
+  vllm-proxy:
+    image: node:22-alpine
+    container_name: vllm-proxy
+    restart: unless-stopped
+    ports:
+      - "11435:11435"
+    environment:
+      RUNNING_IN_DOCKER: "true"
+      VLLM_PROXY_VLLM_URL: "vllm"
+      VLLM_PROXY_VLLM_THINK_URL: "vllm"
+      VLLM_PROXY_PORT: "11435"
+      VLLM_PROXY_MODEL: qwen3.6:27b-q4_K_M
+      VLLM_PROXY_MODEL_THINK: ""
+      VLLM_PROXY_MODEL_ALIAS: ""
+      VLLM_PROXY_MODEL_THINK_ALIAS: ""
+      VLLM_PROXY_CONTEXT_WINDOW: "200000"
+    volumes:
+      - vllm-proxy-app:/app
+    command: >
+      sh -c "
+        apk add --no-cache git &&
+        if [ ! -f /app/start_vllm_proxy.sh ]; then
+          git clone https://github.com/ericli1018/vllm-proxy.git /app;
+        fi &&
+        exec /app/start_vllm_proxy.sh
+      "
+    networks:
+      - ai_suite_network
+
+volumes:
+  vllm-proxy-app:
