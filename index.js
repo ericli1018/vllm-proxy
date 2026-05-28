@@ -161,6 +161,149 @@ function filterServerTools(tools) {
   return tools.filter(t => !isServerTool(t));
 }
 
+// ── Tool Call Fix ─────────────────────────────────────────────────────────────
+// Applied on the Scenario A think=false path (OpenAI→Anthropic conversion).
+// vLLM's qwen3_coder parser correctly extracts name/arguments from XML, but the
+// *model* may still emit wrong field names (e.g. "path" instead of "file_path").
+// This mirrors ollama-proxy's fixToolCall() — same Claude Code tool schema fixes.
+
+const KNOWN_TOOLS = new Set([
+  "Agent","AskUserQuestion","Bash","CronCreate","CronDelete","CronList","Edit",
+  "EnterPlanMode","EnterWorktree","ExitPlanMode","ExitWorktree",
+  "ListMcpResourcesTool","LSP","NotebookEdit","Read","ReadMcpResourceTool",
+  "ScheduleWakeup","Skill","TaskCreate","TaskGet","TaskList","TaskOutput",
+  "TaskStop","TaskUpdate","WaitForMcpServers","WebFetch","WebSearch",
+  "TodoWrite","Write",
+]);
+const SHELL_RE = /^(find|ls|cat|grep|echo|cd|mkdir|rm|mv|cp|touch|chmod|curl|wget|git|npm|node|python|pip|sed|awk|sort|head|tail|wc|ps|which|stat)\b/;
+
+function fixToolCall(rawName, rawInput) {
+  // Strip any stray HTML/XML tags vLLM may leave in the name field
+  const clean = String(rawName).replace(/<\/?\w[^>]*>/g, "").trim();
+  let name  = clean;
+  let input = rawInput;
+
+  // Bare shell command used as tool name → wrap in Bash
+  if (
+    !KNOWN_TOOLS.has(clean) &&
+    !clean.startsWith("mcp__") &&
+    (SHELL_RE.test(clean) || clean.includes(" "))
+  ) {
+    name  = "Bash";
+    input = { command: clean.replace(/<\/parameter[\s\S]*$/, "").trim() };
+  }
+
+  if (typeof input !== "object" || input === null) return { name, input };
+
+  switch (name) {
+    case "Bash": {
+      const cmd = input.command ?? input.code ?? input.cmd ?? input.script ?? input.shell;
+      const out = { command: cmd ?? "" };
+      if (input.timeout !== undefined) out.timeout = input.timeout;
+      return { name, input: out };
+    }
+    case "Read": {
+      const fp = input.file_path ?? input.path ?? input.file ?? input.filepath ?? input.filename;
+      const out = { file_path: fp ?? "" };
+      if (input.offset !== undefined) out.offset = input.offset;
+      if (input.limit  !== undefined) out.limit  = input.limit;
+      return { name, input: out };
+    }
+    case "Write": {
+      const fp      = input.file_path ?? input.path ?? input.file ?? input.filepath;
+      const content = input.content   ?? input.text ?? input.data ?? input.body;
+      return { name, input: { file_path: fp ?? "", content: content ?? "" } };
+    }
+    case "Edit": {
+      const fp  = input.file_path ?? input.path ?? input.file ?? input.filepath;
+      const out = { ...input };
+      if (fp && !out.file_path)      { out.file_path  = fp;            delete out.path; }
+      if (!out.old_string && out.old_str) { out.old_string = out.old_str; delete out.old_str; }
+      if (!out.new_string && out.new_str) { out.new_string = out.new_str; delete out.new_str; }
+      return { name, input: out };
+    }
+    case "Glob": {
+      const pattern = input.pattern ?? input.glob ?? input.file_pattern ?? "";
+      if (!pattern) return { name, input };
+      const out = { pattern };
+      if (input.path !== undefined) out.path = input.path;
+      return { name, input: out };
+    }
+    case "Grep": {
+      const pattern = input.pattern ?? input.query ?? input.search ?? input.regex ?? "";
+      if (!pattern) return { name, input };
+      const GREP_KEYS = new Set(["pattern","path","output_mode","glob","type",
+        "-i","-n","-A","-B","-C","multiline","head_limit"]);
+      const out = { pattern };
+      for (const [k, v] of Object.entries(input)) {
+        if (k !== "pattern" && GREP_KEYS.has(k)) out[k] = v;
+      }
+      return { name, input: out };
+    }
+    case "WebFetch": {
+      const url    = input.url    ?? input.link  ?? input.href  ?? "";
+      const prompt = input.prompt ?? input.query ?? input.question ?? input.instruction ?? "Summarize the content";
+      return { name, input: { url, prompt } };
+    }
+    case "AskUserQuestion": {
+      const rawQuestions = input.questions ?? input.prompts ?? input.items ?? [];
+      const normalized   = rawQuestions.map((q, i) => {
+        const questionText = q.question ?? q.text ?? q.prompt ?? q.content ?? q.message ?? q.q ?? "";
+        const header       = (q.header ?? q.title ?? q.label ?? q.tag ?? q.name ?? `Q${i + 1}`).slice(0, 12);
+        const multiSelect  = q.multiSelect ?? q.multi_select ?? q.multiple ?? q.allowMultiple ?? false;
+        const rawOptions   = q.options ?? q.choices ?? q.answers ?? [];
+        const options      = rawOptions.map(opt => {
+          if (typeof opt === "string") return { label: opt.slice(0, 30), description: opt };
+          return {
+            label:       (opt.label ?? opt.text ?? opt.value ?? opt.name ?? "").slice(0, 30),
+            description:  opt.description ?? opt.desc ?? opt.detail ?? opt.label ?? opt.text ?? "",
+          };
+        });
+        while (options.length < 2) options.push({ label: `Option ${options.length + 1}`, description: "" });
+        return { question: questionText, header, multiSelect, options: options.slice(0, 4) };
+      });
+      return { name, input: { questions: normalized } };
+    }
+    case "ExitPlanMode": {
+      const plan = input.plan ?? input.content ?? input.text ??
+                   input.description ?? input.summary ?? input.response ?? "";
+      return { name, input: { plan } };
+    }
+    case "TodoWrite": {
+      const rawTodos    = input.todos ?? input.tasks ?? input.items ?? [];
+      const VALID_STATUS = new Set(["pending", "in_progress", "completed"]);
+      const STATUS_MAP   = {
+        todo: "pending", not_started: "pending", open: "pending",
+        doing: "in_progress", active: "in_progress", wip: "in_progress", working: "in_progress",
+        done: "completed", complete: "completed", finished: "completed", closed: "completed",
+      };
+      const todos = rawTodos.map(t => {
+        const content   = t.content ?? t.task ?? t.title ?? t.text ?? t.description ?? t.name ?? "";
+        const rawStatus = (t.status ?? t.state ?? "pending").toLowerCase().replace(/[-\s]/g, "_");
+        const status    = VALID_STATUS.has(rawStatus) ? rawStatus : (STATUS_MAP[rawStatus] ?? "pending");
+        const activeForm = t.activeForm ?? t.active_form ?? t.active ??
+          (content.replace(/\.$/, "").replace(/^(\w+)/, v => v.replace(/e$/, "") + "ing") || content);
+        return { content, status, activeForm };
+      });
+      return { name, input: { todos } };
+    }
+    case "Agent": {
+      const prompt       = input.prompt ?? input.task ?? input.instructions ?? input.content ?? input.message ?? "";
+      const description  = input.description ?? input.title ?? input.summary ?? input.name ?? prompt.slice(0, 40);
+      const subagent_type = input.subagent_type ?? input.agent_type ?? input.type ?? input.agent ?? input.mode ?? "general-purpose";
+      return { name, input: { prompt, description, subagent_type } };
+    }
+    case "NotebookEdit": {
+      const np  = input.notebook_path ?? input.path ?? input.file_path ?? "";
+      const out = { ...input };
+      if (np && !out.notebook_path) { out.notebook_path = np; delete out.path; delete out.file_path; }
+      return { name, input: out };
+    }
+    default:
+      return { name, input };
+  }
+}
+
 // ── Anthropic → OpenAI Format Conversion ─────────────────────────────────────
 
 // Extract plain text from Anthropic system field (string or content-block array)
@@ -299,12 +442,15 @@ function oaiToAnthropic(oaiBody, model) {
   }
 
   for (const tc of (message.tool_calls || [])) {
-    let input = {};
-    try { input = JSON.parse(tc.function?.arguments || "{}"); } catch {}
+    let rawInput = {};
+    try { rawInput = JSON.parse(tc.function?.arguments || "{}"); } catch {}
+
+    const { name, input } = fixToolCall(tc.function?.name || "", rawInput);
+
     content.push({
       type:  "tool_use",
       id:    tc.id || `toolu_${Math.random().toString(36).slice(2, 14)}`,
-      name:  tc.function?.name || "",
+      name,
       input,
     });
   }
@@ -327,6 +473,12 @@ function oaiToAnthropic(oaiBody, model) {
 }
 
 // ── OpenAI SSE Stream → Anthropic SSE Stream ─────────────────────────────────
+// Text deltas are forwarded immediately.
+// Tool call chunks are BUFFERED — name + accumulated argument string — and only
+// emitted at stream end after fixToolCall() has had a chance to reshape them.
+// This mirrors ollama-proxy's approach: tool calls are always sent as complete
+// blocks, never as incremental deltas, because fixToolCall() may change both
+// the tool name (sent in content_block_start) and argument field names.
 function oaiStreamToAnthropic(oaiStream, res, model, connId, startTime) {
   const msgId = `msg_${Math.random().toString(36).slice(2, 18)}`;
 
@@ -351,14 +503,13 @@ function oaiStreamToAnthropic(oaiStream, res, model, connId, startTime) {
   const ka   = setInterval(() => { if (!res.writableEnded) res.write(": keep-alive\n\n"); }, KEEPALIVE_MS);
   const done = () => { clearInterval(ka); if (!res.writableEnded) res.end(); };
 
-  let buf          = "";
-  let textIdx      = -1;
-  let nextBlockIdx = 0;
-  let textStarted  = false;
+  let buf         = "";
+  let textIdx     = -1;
+  let textStarted = false;
 
-  // Map: OpenAI tool_calls[].index → { aIdx, toolId, name }
-  // OpenAI streaming sends tool call fields across multiple chunks by index.
-  const toolMap = new Map();
+  // Tool calls: Map<oaiIndex, { id, name, argsBuf }>
+  // Keyed by OpenAI's tool_calls[].index (stable across chunks).
+  const toolBuf = new Map();
 
   let inputTokens  = 0;
   let outputTokens = 0;
@@ -381,10 +532,10 @@ function oaiStreamToAnthropic(oaiStream, res, model, connId, startTime) {
       if (!choice) continue;
       const delta = choice.delta || {};
 
-      // ── Text delta ──
+      // ── Text delta — emit immediately ──
       if (typeof delta.content === "string" && delta.content) {
         if (!textStarted) {
-          textIdx = nextBlockIdx++;
+          textIdx = 0;           // text block is always index 0 when present
           sse("content_block_start", {
             type: "content_block_start", index: textIdx,
             content_block: { type: "text", text: "" },
@@ -397,29 +548,21 @@ function oaiStreamToAnthropic(oaiStream, res, model, connId, startTime) {
         });
       }
 
-      // ── Tool call deltas ──
-      // Each tool call has a stable index; id/name only appear in the first chunk.
+      // ── Tool call deltas — buffer only, no SSE yet ──
       for (const tc of (delta.tool_calls || [])) {
         const oaiIdx = tc.index ?? 0;
-
-        if (!toolMap.has(oaiIdx)) {
-          const aIdx   = nextBlockIdx++;
-          const toolId = tc.id || `toolu_${Math.random().toString(36).slice(2, 14)}`;
-          const name   = tc.function?.name || "";
-          toolMap.set(oaiIdx, { aIdx, toolId, name });
-          sse("content_block_start", {
-            type: "content_block_start", index: aIdx,
-            content_block: { type: "tool_use", id: toolId, name, input: {} },
+        if (!toolBuf.has(oaiIdx)) {
+          toolBuf.set(oaiIdx, {
+            id:      tc.id || `toolu_${Math.random().toString(36).slice(2, 14)}`,
+            name:    tc.function?.name || "",
+            argsBuf: "",
           });
         }
-
-        if (tc.function?.arguments) {
-          const { aIdx } = toolMap.get(oaiIdx);
-          sse("content_block_delta", {
-            type: "content_block_delta", index: aIdx,
-            delta: { type: "input_json_delta", partial_json: tc.function.arguments },
-          });
-        }
+        const entry = toolBuf.get(oaiIdx);
+        // id / name only arrive in the first chunk; later chunks may refine name
+        if (tc.id)               entry.id   = tc.id;
+        if (tc.function?.name)   entry.name = tc.function.name;
+        if (tc.function?.arguments) entry.argsBuf += tc.function.arguments;
       }
 
       // ── Finish reason ──
@@ -427,7 +570,7 @@ function oaiStreamToAnthropic(oaiStream, res, model, connId, startTime) {
         stopReason = choice.finish_reason === "tool_calls" ? "tool_use" : "end_turn";
       }
 
-      // ── Usage (appears in last chunk when stream_options.include_usage=true) ──
+      // ── Usage (last chunk, only when stream_options.include_usage=true) ──
       if (p.usage) {
         inputTokens  = p.usage.prompt_tokens    || 0;
         outputTokens = p.usage.completion_tokens || 0;
@@ -436,12 +579,31 @@ function oaiStreamToAnthropic(oaiStream, res, model, connId, startTime) {
   });
 
   oaiStream.on("end", () => {
-    // Close text block
+    // Close text block if we opened one
     if (textStarted) {
       sse("content_block_stop", { type: "content_block_stop", index: textIdx });
     }
-    // Close all tool blocks
-    for (const [, { aIdx }] of toolMap) {
+
+    // Emit all buffered tool calls — after fixToolCall() — as complete blocks.
+    // Block index continues from where text left off.
+    let nextIdx = textStarted ? 1 : 0;
+
+    for (const [, entry] of toolBuf) {
+      let rawInput = {};
+      try { rawInput = JSON.parse(entry.argsBuf || "{}"); } catch {}
+
+      const { name, input } = fixToolCall(entry.name, rawInput);
+      const toolId          = entry.id;
+      const aIdx            = nextIdx++;
+
+      sse("content_block_start", {
+        type: "content_block_start", index: aIdx,
+        content_block: { type: "tool_use", id: toolId, name, input: {} },
+      });
+      sse("content_block_delta", {
+        type: "content_block_delta", index: aIdx,
+        delta: { type: "input_json_delta", partial_json: JSON.stringify(input) },
+      });
       sse("content_block_stop", { type: "content_block_stop", index: aIdx });
     }
 
